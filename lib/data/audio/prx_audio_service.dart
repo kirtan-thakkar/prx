@@ -17,11 +17,13 @@ class PrxAudioService {
   final AudioPlayer _ui = AudioPlayer();
   final AudioPlayer _horn = AudioPlayer();
   final AudioPlayer _engine = AudioPlayer();
+  final AudioPlayer _music = AudioPlayer();
 
   Timer? _hornFadeTimer;
   Timer? _rpmTimer;
 
   bool _engineRunning = false;
+  bool _musicRunning = false;
   bool _hornActive = false;
   double _hornCurrentVol = 0;
 
@@ -57,6 +59,7 @@ class PrxAudioService {
       await _ui.setReleaseMode(ReleaseMode.stop);
       await _horn.setReleaseMode(ReleaseMode.loop);
       await _engine.setReleaseMode(ReleaseMode.loop);
+      await _music.setReleaseMode(ReleaseMode.loop);
     } catch (e) {
       debugPrint('PRX Audio configure error: $e');
     }
@@ -188,6 +191,28 @@ class PrxAudioService {
     }
   }
 
+  /// Starts looping background music if `assets/audio/music.mp3` is provided.
+  Future<void> setMusicEnabled(bool enabled) async {
+    try {
+      if (!enabled) {
+        if (_musicRunning) {
+          _musicRunning = false;
+          await _music.stop();
+        }
+        return;
+      }
+      if (!_musicRunning) {
+        _musicRunning = true;
+        await _music.play(
+          AssetSource('audio/music.mp3'),
+          volume: (_master * 0.35).clamp(0.0, 1.0),
+        );
+      }
+    } catch (_) {
+      _musicRunning = false;
+    }
+  }
+
   void dispose() {
     _hornFadeTimer?.cancel();
     _rpmTimer?.cancel();
@@ -197,6 +222,7 @@ class PrxAudioService {
       _ui.dispose();
       _horn.dispose();
       _engine.dispose();
+      _music.dispose();
     } catch (_) {}
   }
 }

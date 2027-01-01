@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import '../../core/theme/prx_theme.dart';
@@ -66,7 +67,10 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                         Padding(
                           padding: const EdgeInsets.symmetric(vertical: 2),
                           child: InkWell(
-                            onTap: () => setState(() => _tab = t),
+                            onTap: () {
+                              HapticFeedback.selectionClick();
+                              setState(() => _tab = t);
+                            },
                             borderRadius: BorderRadius.circular(8),
                             child: Container(
                               padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
@@ -483,15 +487,84 @@ class _HapticsTab extends ConsumerWidget {
             label: 'Auto feedback mode',
             subtitle: 'Disable to customize individual vibration events',
             value: s.hapticsAuto,
-            onChanged: (v) => update((x) => x.copyWith(hapticsAuto: v)),
+            onChanged: (v) {
+              HapticFeedback.mediumImpact();
+              update((x) => x.copyWith(hapticsAuto: v));
+            },
           ),
           const Divider(color: PrxColors.borderSubtle),
-          PrxToggleRow(label: 'Car hit', value: s.hapticCarHit, onChanged: (v) => update((x) => x.copyWith(hapticCarHit: v))),
-          PrxToggleRow(label: 'Engine hum', value: s.hapticEngineHum, onChanged: (v) => update((x) => x.copyWith(hapticEngineHum: v))),
-          PrxToggleRow(label: 'Tyre impact', value: s.hapticTyreImpact, onChanged: (v) => update((x) => x.copyWith(hapticTyreImpact: v))),
-          PrxToggleRow(label: 'Brake', value: s.hapticBrake, onChanged: (v) => update((x) => x.copyWith(hapticBrake: v))),
-          PrxToggleRow(label: 'Acceleration', value: s.hapticAccel, onChanged: (v) => update((x) => x.copyWith(hapticAccel: v))),
-          PrxToggleRow(label: 'Drift', value: s.hapticDrift, onChanged: (v) => update((x) => x.copyWith(hapticDrift: v))),
+          PrxToggleRow(
+            label: 'Car hit',
+            value: s.hapticCarHit,
+            onChanged: (v) {
+              HapticFeedback.heavyImpact();
+              update((x) => x.copyWith(hapticCarHit: v));
+            },
+          ),
+          PrxToggleRow(
+            label: 'Engine hum',
+            value: s.hapticEngineHum,
+            onChanged: (v) {
+              HapticFeedback.selectionClick();
+              update((x) => x.copyWith(hapticEngineHum: v));
+            },
+          ),
+          PrxToggleRow(
+            label: 'Tyre impact',
+            value: s.hapticTyreImpact,
+            onChanged: (v) {
+              HapticFeedback.mediumImpact();
+              update((x) => x.copyWith(hapticTyreImpact: v));
+            },
+          ),
+          PrxToggleRow(
+            label: 'Brake',
+            value: s.hapticBrake,
+            onChanged: (v) {
+              HapticFeedback.mediumImpact();
+              update((x) => x.copyWith(hapticBrake: v));
+            },
+          ),
+          PrxToggleRow(
+            label: 'Acceleration',
+            value: s.hapticAccel,
+            onChanged: (v) {
+              HapticFeedback.lightImpact();
+              update((x) => x.copyWith(hapticAccel: v));
+            },
+          ),
+          PrxToggleRow(
+            label: 'Drift',
+            value: s.hapticDrift,
+            onChanged: (v) {
+              HapticFeedback.vibrate();
+              update((x) => x.copyWith(hapticDrift: v));
+            },
+          ),
+          const SizedBox(height: 10),
+          Row(
+            children: [
+              PrxButton(
+                label: 'Test Light',
+                compact: true,
+                outlined: true,
+                onPressed: () => HapticFeedback.lightImpact(),
+              ),
+              const SizedBox(width: 8),
+              PrxButton(
+                label: 'Test Strong',
+                compact: true,
+                outlined: true,
+                onPressed: () => HapticFeedback.heavyImpact(),
+              ),
+              const SizedBox(width: 8),
+              PrxButton(
+                label: 'Test Buzz',
+                compact: true,
+                onPressed: () => HapticFeedback.vibrate(),
+              ),
+            ],
+          ),
         ],
       ),
     );
@@ -670,6 +743,7 @@ class _SliderRow extends StatelessWidget {
             max: max,
             activeColor: context.prx.accent,
             inactiveColor: PrxColors.surfaceRaised,
+            onChangeStart: (_) => HapticFeedback.selectionClick(),
             onChanged: onChanged,
           ),
         ),
