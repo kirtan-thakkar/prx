@@ -46,17 +46,34 @@ class DriveCommandNotifier extends Notifier<DriveCommand> {
   }
 
   void setThrottle(double value) {
+    final prev = state.throttle;
     final next = value.clamp(0.0, 1.0);
     state = state.copyWith(throttle: next);
-    ref.read(audioServiceProvider).updateEngine(
-          powerOn: state.carPowerOn,
-          throttle: next,
-        );
+    final audio = ref.read(audioServiceProvider);
+    audio.updateEngine(
+      powerOn: state.carPowerOn,
+      throttle: next,
+      braking: state.brake > 0.1,
+    );
+    if (prev > 0.4 && next == 0 && state.carPowerOn) {
+      audio.playBrakeDecel();
+    }
     _sync();
   }
 
   void setBrake(double value) {
-    state = state.copyWith(brake: value.clamp(0.0, 1.0));
+    final prev = state.brake;
+    final next = value.clamp(0.0, 1.0);
+    state = state.copyWith(brake: next);
+    final audio = ref.read(audioServiceProvider);
+    audio.updateEngine(
+      powerOn: state.carPowerOn,
+      throttle: state.throttle,
+      braking: next > 0.1,
+    );
+    if (next > 0.1 && prev <= 0.1 && state.carPowerOn) {
+      audio.playBrakeDecel();
+    }
     _sync();
   }
 

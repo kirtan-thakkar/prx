@@ -1,21 +1,35 @@
+import 'dart:async';
 import 'package:audioplayers/audioplayers.dart';
 import 'package:flutter/foundation.dart';
 
-/// Centralized PRX audio service playing local synthesized WAV effects
-/// (easy to swap with final team audio files in `assets/audio/` later).
-/// Uses `AndroidAudioFocus.none` so engine hum, horn, SFX, and UI sounds
-/// can play simultaneously without muting each other on Android 15.
+/// Centralized PRX audio service with:
+/// - Dynamic RPM engine pitch/volume loop (accelerates up & decelerates smoothly down)
+/// - Brake / deceleration downshift crackle sound cue
+/// - Continuous horn loop with smooth ~280ms fade-out on release
+/// - Swap any `.wav` in `assets/audio/` with real Lamborghini recordings anytime.
 class PrxAudioService {
   PrxAudioService() {
     _configurePlayers();
   }
 
   final AudioPlayer _sfx = AudioPlayer();
+  final AudioPlayer _brake = AudioPlayer();
   final AudioPlayer _ui = AudioPlayer();
   final AudioPlayer _horn = AudioPlayer();
   final AudioPlayer _engine = AudioPlayer();
 
+  Timer? _hornFadeTimer;
+  Timer? _rpmTimer;
+
   bool _engineRunning = false;
+  bool _hornActive = false;
+  double _hornCurrentVol = 0;
+
+  double _targetRpm = 0.0; // 0.0 idle .. 1.0 redline
+  double _currentRpm = 0.0;
+  bool _powerOn = false;
+  bool _braking = false;
+
   double _master = 0.8;
   double _car = 1.0;
   double _sfxVol = 0.75;
@@ -39,12 +53,34 @@ class PrxAudioService {
         ),
       );
       await _sfx.setReleaseMode(ReleaseMode.stop);
+      await _brake.setReleaseMode(ReleaseMode.stop);
       await _ui.setReleaseMode(ReleaseMode.stop);
       await _horn.setReleaseMode(ReleaseMode.loop);
       await _engine.setReleaseMode(ReleaseMode.loop);
     } catch (e) {
       debugPrint('PRX Audio configure error: $e');
     }
+
+    // Smooth 20Hz RPM simulation loop for realistic acceleration & deceleration feel.
+    _rpmTimer = Timer.periodic(const Duration(milliseconds: 50), (_) => _tickRpm());
+  }
+
+  void _tickRpm() {
+    if (!_engineRunning || !_powerOn) return;
+
+    final rate = _targetRpm > _currentRpm
+        ? 0.085 // punchy acceleration climb
+        : (_braking ? 0.14 : 0.045); // faster drop under brake, smooth coast-down off gas
+    final next = _currentRpm + (_targetRpm - _currentRpm) * rate;
+    if ((next - _currentRpm).abs() < 0.004) return;
+    _currentRpm = next.clamp(0.0, 1.0);
+
+    final playbackRate = (0.62 + _currentRpm * 1.65).clamp(0.5, 2.4);
+    final vol = (_master * _car * (0.20 + _currentRpm * 0.62)).clamp(0.0, 1.0);
+    try {
+      _engine.setPlaybackRate(playbackRate);
+      _engine.setVolume(vol);
+    } catch (_) {}
   }
 
   void updateVolumes({
@@ -58,8 +94,11 @@ class PrxAudioService {
     _sfxVol = (sfx / 100).clamp(0.0, 1.0);
     _uiVol = (ui / 100).clamp(0.0, 1.0);
     try {
-      _engine.setVolume((_master * _car * 0.45).clamp(0.0, 1.0));
-      _horn.setVolume((_master * _car * 0.8).clamp(0.0, 1.0));
+      _engine.setVolume((_master * _car * (0.20 + _currentRpm * 0.62)).clamp(0.0, 1.0));
+      if (_hornActive) {
+        _hornCurrentVol = (_master * _car * 0.85).clamp(0.0, 1.0);
+        _horn.setVolume(_hornCurrentVol);
+      }
     } catch (e) {
       debugPrint('PRX Audio volume error: $e');
     }
@@ -82,38 +121,67 @@ class PrxAudioService {
   Future<void> playCountdownBeep() => _play(_sfx, 'beep_ready.wav', _master * _sfxVol);
   Future<void> playGoBeep() => _play(_sfx, 'beep_go.wav', _master * _sfxVol);
 
+  Future<void> playBrakeDecel() =>
+      _play(_brake, 'brake_decel.wav', (_master * _car * 0.85).clamp(0.0, 1.0));
+
   Future<void> setHorn(bool active) async {
+    _hornFadeTimer?.cancel();
+    _hornActive = active;
     try {
       if (active) {
-        final vol = (_master * _car * 0.8).clamp(0.0, 1.0);
+        final vol = (_master * _car * 0.85).clamp(0.0, 1.0);
         if (vol <= 0.01) return;
+        _hornCurrentVol = vol;
         await _horn.play(AssetSource('audio/horn.wav'), volume: vol);
       } else {
-        await _horn.stop();
+        // Smooth fade-out over ~280ms when horn is released.
+        const steps = 10;
+        final startVol = _hornCurrentVol > 0 ? _hornCurrentVol : (_master * _car * 0.85);
+        var step = 0;
+        _hornFadeTimer = Timer.periodic(const Duration(milliseconds: 28), (t) async {
+          step++;
+          final nextVol = (startVol * (1.0 - step / steps)).clamp(0.0, 1.0);
+          _hornCurrentVol = nextVol;
+          try {
+            if (step >= steps || nextVol <= 0.01) {
+              t.cancel();
+              await _horn.stop();
+            } else {
+              await _horn.setVolume(nextVol);
+            }
+          } catch (_) {
+            t.cancel();
+          }
+        });
       }
     } catch (e) {
       debugPrint('PRX Audio horn error: $e');
     }
   }
 
-  Future<void> updateEngine({required bool powerOn, required double throttle}) async {
+  Future<void> updateEngine({
+    required bool powerOn,
+    required double throttle,
+    bool braking = false,
+  }) async {
+    _powerOn = powerOn;
+    _braking = braking;
+    _targetRpm = braking ? 0.0 : throttle.clamp(0.0, 1.0);
     try {
       if (!powerOn) {
+        _targetRpm = 0.0;
+        _currentRpm = 0.0;
         if (_engineRunning) {
           _engineRunning = false;
           await _engine.stop();
         }
         return;
       }
-      final baseVol = (_master * _car * (0.22 + throttle.clamp(0.0, 1.0) * 0.45)).clamp(0.0, 1.0);
-      final rate = (0.88 + throttle.clamp(0.0, 1.0) * 1.15).clamp(0.5, 2.5);
       if (!_engineRunning) {
         _engineRunning = true;
-        await _engine.play(AssetSource('audio/engine_idle.wav'), volume: baseVol);
-        await _engine.setPlaybackRate(rate);
-      } else {
-        await _engine.setVolume(baseVol);
-        await _engine.setPlaybackRate(rate);
+        final initVol = (_master * _car * 0.22).clamp(0.0, 1.0);
+        await _engine.play(AssetSource('audio/engine_idle.wav'), volume: initVol);
+        await _engine.setPlaybackRate(0.62);
       }
     } catch (e) {
       debugPrint('PRX Audio engine error: $e');
@@ -121,8 +189,11 @@ class PrxAudioService {
   }
 
   void dispose() {
+    _hornFadeTimer?.cancel();
+    _rpmTimer?.cancel();
     try {
       _sfx.dispose();
+      _brake.dispose();
       _ui.dispose();
       _horn.dispose();
       _engine.dispose();
