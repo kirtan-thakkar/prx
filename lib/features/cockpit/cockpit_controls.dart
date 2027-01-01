@@ -1,11 +1,16 @@
 import 'dart:math' as math;
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import '../../core/theme/prx_theme.dart';
 import '../../core/theme/prx_tokens.dart';
 import '../../core/theme/prx_typography.dart';
 
-/// Interactive rotating steering wheel control matching the Figma cockpit.
+/// Smooth multi-touch virtual steering wheel using:
+/// - Raw `Listener` pointer-ID isolation (safe alongside Gas/Brake pedals)
+/// - Relative `atan2` rotational tracking from the initial grab angle
+/// - `Ticker`-driven exponential smoothing while dragging + spring-return on release
+/// - Small center deadzone + deadband emit to avoid jitter and unnecessary rebuilds
 class PrxSteeringWheel extends StatefulWidget {
   const PrxSteeringWheel({
     super.key,
@@ -20,40 +25,126 @@ class PrxSteeringWheel extends StatefulWidget {
   State<PrxSteeringWheel> createState() => _PrxSteeringWheelState();
 }
 
-class _PrxSteeringWheelState extends State<PrxSteeringWheel> {
-  double _angle = 0; // radians, clamped -pi/2 .. pi/2
+class _PrxSteeringWheelState extends State<PrxSteeringWheel>
+    with SingleTickerProviderStateMixin {
+  static const double _maxLockRad = math.pi * 0.62; // ~112° left/right lock
+  static const double _deadzone = 0.04;
 
-  void _updateFromLocal(Offset local) {
-    final center = Offset(widget.size / 2, widget.size / 2);
-    final dx = (local.dx - center.dx).clamp(-widget.size / 2, widget.size / 2);
-    final norm = (dx / (widget.size * 0.42)).clamp(-1.0, 1.0);
-    setState(() => _angle = norm * (math.pi * 0.42));
-    widget.onChanged(norm);
+  late final Ticker _ticker;
+  int? _activePointerId;
+  double _lastPointerAngle = 0;
+  double _targetAngle = 0;
+  double _currentAngle = 0;
+  double _lastEmitted = 0;
+  bool _hitMaxLock = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _ticker = createTicker(_onTick)..start();
   }
 
-  void _reset() {
-    setState(() => _angle = 0);
-    widget.onChanged(0);
+  @override
+  void dispose() {
+    _ticker.dispose();
+    super.dispose();
+  }
+
+  void _onTick(Duration _) {
+    final stiffness = _activePointerId == null ? 0.18 : 0.36;
+    final next = _currentAngle + (_targetAngle - _currentAngle) * stiffness;
+
+    if ((next - _currentAngle).abs() < 0.001 && (_targetAngle - next).abs() < 0.001) {
+      if (_currentAngle == _targetAngle) return;
+      _currentAngle = _targetAngle;
+    } else {
+      _currentAngle = next;
+    }
+
+    final rawNorm = (_currentAngle / _maxLockRad).clamp(-1.0, 1.0);
+    final norm = rawNorm.abs() < _deadzone ? 0.0 : rawNorm;
+
+    if ((norm - _lastEmitted).abs() > 0.01 || (norm == 0.0 && _lastEmitted != 0.0)) {
+      _lastEmitted = norm;
+      widget.onChanged(norm);
+    }
+
+    setState(() {});
+  }
+
+  double _angleFromCenter(Offset localPosition) {
+    final center = Offset(widget.size / 2, widget.size / 2);
+    final delta = localPosition - center;
+    return math.atan2(delta.dy, delta.dx);
+  }
+
+  double _shortestDelta(double current, double previous) {
+    var d = current - previous;
+    while (d > math.pi) {
+      d -= 2 * math.pi;
+    }
+    while (d < -math.pi) {
+      d += 2 * math.pi;
+    }
+    return d;
+  }
+
+  void _onPointerDown(PointerDownEvent e) {
+    if (_activePointerId != null) return;
+    _activePointerId = e.pointer;
+    _lastPointerAngle = _angleFromCenter(e.localPosition);
+    _hitMaxLock = false;
+    HapticFeedback.selectionClick();
+  }
+
+  void _onPointerMove(PointerMoveEvent e) {
+    if (e.pointer != _activePointerId) return;
+    final center = Offset(widget.size / 2, widget.size / 2);
+    if ((e.localPosition - center).distance < widget.size * 0.12) return;
+
+    final angle = _angleFromCenter(e.localPosition);
+    final delta = _shortestDelta(angle, _lastPointerAngle);
+    _lastPointerAngle = angle;
+
+    final clamped = (_targetAngle + delta).clamp(-_maxLockRad, _maxLockRad);
+    if (clamped.abs() >= _maxLockRad - 0.01 && !_hitMaxLock) {
+      _hitMaxLock = true;
+      HapticFeedback.lightImpact();
+    } else if (clamped.abs() < _maxLockRad * 0.9) {
+      _hitMaxLock = false;
+    }
+    _targetAngle = clamped;
+  }
+
+  void _release(int pointer) {
+    if (pointer != _activePointerId) return;
+    _activePointerId = null;
+    _targetAngle = 0;
+    _hitMaxLock = false;
   }
 
   @override
   Widget build(BuildContext context) {
-    return GestureDetector(
-      onPanStart: (d) {
-        HapticFeedback.selectionClick();
-        _updateFromLocal(d.localPosition);
-      },
-      onPanUpdate: (d) => _updateFromLocal(d.localPosition),
-      onPanEnd: (_) => _reset(),
-      onPanCancel: _reset,
-      child: Transform.rotate(
-        angle: _angle,
-        child: CustomPaint(
-          size: Size.square(widget.size),
-          painter: _SteeringPainter(
-            color: PrxColors.chassisSlate,
-            accent: context.prx.accent,
-            active: _angle.abs() > 0.05,
+    return RepaintBoundary(
+      child: Listener(
+        behavior: HitTestBehavior.opaque,
+        onPointerDown: _onPointerDown,
+        onPointerMove: _onPointerMove,
+        onPointerUp: (e) => _release(e.pointer),
+        onPointerCancel: (e) => _release(e.pointer),
+        child: SizedBox(
+          width: widget.size,
+          height: widget.size,
+          child: Transform.rotate(
+            angle: _currentAngle,
+            child: CustomPaint(
+              size: Size.square(widget.size),
+              painter: _SteeringPainter(
+                color: PrxColors.chassisSlate,
+                accent: context.prx.accent,
+                active: _activePointerId != null || _currentAngle.abs() > 0.05,
+              ),
+            ),
           ),
         ),
       ),
@@ -237,13 +328,11 @@ class _PrxGasPedalState extends State<PrxGasPedal> {
   @override
   Widget build(BuildContext context) {
     final prx = context.prx;
-    return GestureDetector(
-      onTapDown: (_) => _set(true),
-      onTapUp: (_) => _set(false),
-      onTapCancel: () => _set(false),
-      onPanStart: (_) => _set(true),
-      onPanEnd: (_) => _set(false),
-      onPanCancel: () => _set(false),
+    return Listener(
+      behavior: HitTestBehavior.opaque,
+      onPointerDown: (_) => _set(true),
+      onPointerUp: (_) => _set(false),
+      onPointerCancel: (_) => _set(false),
       child: AnimatedContainer(
         duration: const Duration(milliseconds: 90),
         width: 82 * widget.scale,
@@ -313,13 +402,11 @@ class _PrxBrakePedalState extends State<PrxBrakePedal> {
 
   @override
   Widget build(BuildContext context) {
-    return GestureDetector(
-      onTapDown: (_) => _set(true),
-      onTapUp: (_) => _set(false),
-      onTapCancel: () => _set(false),
-      onPanStart: (_) => _set(true),
-      onPanEnd: (_) => _set(false),
-      onPanCancel: () => _set(false),
+    return Listener(
+      behavior: HitTestBehavior.opaque,
+      onPointerDown: (_) => _set(true),
+      onPointerUp: (_) => _set(false),
+      onPointerCancel: (_) => _set(false),
       child: AnimatedContainer(
         duration: const Duration(milliseconds: 90),
         width: 68 * widget.scale,

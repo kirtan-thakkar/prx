@@ -725,14 +725,14 @@ class RaceLobbyScreen extends ConsumerWidget {
 }
 
 /// S21 / S22 · Start lights countdown → GO! → Live Race HUD.
-class RaceCountdownScreen extends StatefulWidget {
+class RaceCountdownScreen extends ConsumerStatefulWidget {
   const RaceCountdownScreen({super.key});
 
   @override
-  State<RaceCountdownScreen> createState() => _RaceCountdownScreenState();
+  ConsumerState<RaceCountdownScreen> createState() => _RaceCountdownScreenState();
 }
 
-class _RaceCountdownScreenState extends State<RaceCountdownScreen> {
+class _RaceCountdownScreenState extends ConsumerState<RaceCountdownScreen> {
   int _lit = 1;
   bool _go = false;
   Timer? _timer;
@@ -740,12 +740,15 @@ class _RaceCountdownScreenState extends State<RaceCountdownScreen> {
   @override
   void initState() {
     super.initState();
+    ref.read(audioServiceProvider).playCountdownBeep();
     _timer = Timer.periodic(const Duration(milliseconds: 700), (t) {
       if (!mounted) return;
       if (_lit < 5) {
         setState(() => _lit++);
+        ref.read(audioServiceProvider).playCountdownBeep();
       } else if (!_go) {
         setState(() => _go = true);
+        ref.read(audioServiceProvider).playGoBeep();
       } else {
         t.cancel();
         context.go('/race/live');

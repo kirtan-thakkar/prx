@@ -1,8 +1,15 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../core/theme/prx_tokens.dart';
+import '../audio/prx_audio_service.dart';
 import '../models/prx_models.dart';
 import '../transport/car_transport.dart';
 import '../transport/mock_car_transport.dart';
+
+final audioServiceProvider = Provider<PrxAudioService>((ref) {
+  final audio = PrxAudioService();
+  ref.onDispose(audio.dispose);
+  return audio;
+});
 
 /// Swap `MockCarTransport()` with `RealCarTransport(...)` when Wi-Fi protocol arrives.
 final carTransportProvider = Provider<CarTransport>((ref) {
@@ -39,7 +46,12 @@ class DriveCommandNotifier extends Notifier<DriveCommand> {
   }
 
   void setThrottle(double value) {
-    state = state.copyWith(throttle: value.clamp(0.0, 1.0));
+    final next = value.clamp(0.0, 1.0);
+    state = state.copyWith(throttle: next);
+    ref.read(audioServiceProvider).updateEngine(
+          powerOn: state.carPowerOn,
+          throttle: next,
+        );
     _sync();
   }
 
@@ -50,16 +62,27 @@ class DriveCommandNotifier extends Notifier<DriveCommand> {
 
   void toggleHeadlights() {
     state = state.copyWith(headlightsOn: !state.headlightsOn);
+    ref.read(audioServiceProvider).playUiClick();
     _sync();
   }
 
   void setHorn(bool active) {
     state = state.copyWith(hornActive: active);
+    ref.read(audioServiceProvider).setHorn(active);
     _sync();
   }
 
   void togglePower() {
-    state = state.copyWith(carPowerOn: !state.carPowerOn, throttle: 0);
+    final turningOn = !state.carPowerOn;
+    state = state.copyWith(carPowerOn: turningOn, throttle: 0);
+    final audio = ref.read(audioServiceProvider);
+    if (turningOn) {
+      audio.playCarStart();
+      audio.updateEngine(powerOn: true, throttle: 0);
+    } else {
+      audio.updateEngine(powerOn: false, throttle: 0);
+      audio.playCarOff();
+    }
     _sync();
   }
 
@@ -68,12 +91,14 @@ class DriveCommandNotifier extends Notifier<DriveCommand> {
     final idx = steps.indexOf(state.speedLimitPercent);
     final next = steps[(idx + 1) % steps.length];
     state = state.copyWith(speedLimitPercent: next);
+    ref.read(audioServiceProvider).playUiClick();
     _sync();
   }
 
   void setMode(PrxMode mode) {
     state = state.copyWith(mode: mode);
     ref.read(modeProvider.notifier).setMode(mode);
+    ref.read(audioServiceProvider).playModeSwitch();
     _sync();
   }
 }
@@ -87,6 +112,12 @@ class SettingsNotifier extends Notifier<PrxSettings> {
 
   void update(PrxSettings Function(PrxSettings s) fn) {
     state = fn(state);
+    ref.read(audioServiceProvider).updateVolumes(
+          master: state.masterVolume,
+          car: state.carVolume,
+          sfx: state.sfxVolume,
+          ui: state.uiVolume,
+        );
   }
 }
 

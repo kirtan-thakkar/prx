@@ -132,6 +132,9 @@ class _ConnectingScreenState extends ConsumerState<ConnectingScreen> {
     final hotspot = ref.read(settingsProvider).hotspotName;
     await ref.read(carTransportProvider).connect(hotspotName: hotspot);
     if (mounted) {
+      final audio = ref.read(audioServiceProvider);
+      audio.playCarStart();
+      audio.updateEngine(powerOn: true, throttle: 0);
       context.go('/cockpit');
     }
   }
