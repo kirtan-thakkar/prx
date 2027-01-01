@@ -1,8 +1,10 @@
 import 'package:audioplayers/audioplayers.dart';
+import 'package:flutter/foundation.dart';
 
 /// Centralized PRX audio service playing local synthesized WAV effects
 /// (easy to swap with final team audio files in `assets/audio/` later).
-/// All methods fail silently in headless widget tests or missing-audio environments.
+/// Uses `AndroidAudioFocus.none` so engine hum, horn, SFX, and UI sounds
+/// can play simultaneously without muting each other on Android 15.
 class PrxAudioService {
   PrxAudioService() {
     _configurePlayers();
@@ -19,13 +21,30 @@ class PrxAudioService {
   double _sfxVol = 0.75;
   double _uiVol = 0.6;
 
-  void _configurePlayers() {
+  Future<void> _configurePlayers() async {
     try {
-      _sfx.setReleaseMode(ReleaseMode.stop);
-      _ui.setReleaseMode(ReleaseMode.stop);
-      _horn.setReleaseMode(ReleaseMode.loop);
-      _engine.setReleaseMode(ReleaseMode.loop);
-    } catch (_) {}
+      await AudioPlayer.global.setAudioContext(
+        AudioContext(
+          android: const AudioContextAndroid(
+            isSpeakerphoneOn: false,
+            stayAwake: false,
+            contentType: AndroidContentType.sonification,
+            usageType: AndroidUsageType.game,
+            audioFocus: AndroidAudioFocus.none,
+          ),
+          iOS: AudioContextIOS(
+            category: AVAudioSessionCategory.ambient,
+            options: const {AVAudioSessionOptions.mixWithOthers},
+          ),
+        ),
+      );
+      await _sfx.setReleaseMode(ReleaseMode.stop);
+      await _ui.setReleaseMode(ReleaseMode.stop);
+      await _horn.setReleaseMode(ReleaseMode.loop);
+      await _engine.setReleaseMode(ReleaseMode.loop);
+    } catch (e) {
+      debugPrint('PRX Audio configure error: $e');
+    }
   }
 
   void updateVolumes({
@@ -41,16 +60,19 @@ class PrxAudioService {
     try {
       _engine.setVolume((_master * _car * 0.45).clamp(0.0, 1.0));
       _horn.setVolume((_master * _car * 0.8).clamp(0.0, 1.0));
-    } catch (_) {}
+    } catch (e) {
+      debugPrint('PRX Audio volume error: $e');
+    }
   }
 
   Future<void> _play(AudioPlayer player, String file, double vol) async {
     if (vol <= 0.01) return;
     try {
       await player.stop();
-      await player.setVolume(vol.clamp(0.0, 1.0));
-      await player.play(AssetSource('audio/$file'));
-    } catch (_) {}
+      await player.play(AssetSource('audio/$file'), volume: vol.clamp(0.0, 1.0));
+    } catch (e) {
+      debugPrint('PRX Audio play($file) error: $e');
+    }
   }
 
   Future<void> playUiClick() => _play(_ui, 'ui_click.wav', _master * _uiVol * 0.75);
@@ -65,12 +87,13 @@ class PrxAudioService {
       if (active) {
         final vol = (_master * _car * 0.8).clamp(0.0, 1.0);
         if (vol <= 0.01) return;
-        await _horn.setVolume(vol);
-        await _horn.play(AssetSource('audio/horn.wav'));
+        await _horn.play(AssetSource('audio/horn.wav'), volume: vol);
       } else {
         await _horn.stop();
       }
-    } catch (_) {}
+    } catch (e) {
+      debugPrint('PRX Audio horn error: $e');
+    }
   }
 
   Future<void> updateEngine({required bool powerOn, required double throttle}) async {
@@ -82,18 +105,19 @@ class PrxAudioService {
         }
         return;
       }
-      final baseVol = (_master * _car * (0.16 + throttle.clamp(0.0, 1.0) * 0.34)).clamp(0.0, 1.0);
+      final baseVol = (_master * _car * (0.22 + throttle.clamp(0.0, 1.0) * 0.45)).clamp(0.0, 1.0);
       final rate = (0.88 + throttle.clamp(0.0, 1.0) * 1.15).clamp(0.5, 2.5);
       if (!_engineRunning) {
         _engineRunning = true;
-        await _engine.setVolume(baseVol);
+        await _engine.play(AssetSource('audio/engine_idle.wav'), volume: baseVol);
         await _engine.setPlaybackRate(rate);
-        await _engine.play(AssetSource('audio/engine_idle.wav'));
       } else {
         await _engine.setVolume(baseVol);
         await _engine.setPlaybackRate(rate);
       }
-    } catch (_) {}
+    } catch (e) {
+      debugPrint('PRX Audio engine error: $e');
+    }
   }
 
   void dispose() {
