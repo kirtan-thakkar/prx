@@ -1,228 +1,244 @@
 import 'dart:async';
-import 'package:audioplayers/audioplayers.dart';
+import 'dart:math' as math;
+
 import 'package:flutter/foundation.dart';
+import 'package:flutter_soloud/flutter_soloud.dart';
 
-/// Centralized PRX audio service with:
-/// - Dynamic RPM engine pitch/volume loop (accelerates up & decelerates smoothly down)
-/// - Brake / deceleration downshift crackle sound cue
-/// - Continuous horn loop with smooth ~280ms fade-out on release
-/// - Swap any `.wav` in `assets/audio/` with real Lamborghini recordings anytime.
+enum PrxSfx { uiClick, modeSwitch, countdown, go }
+
+/// Every method is safe to call even if init failed or a file is missing.
 class PrxAudioService {
-  PrxAudioService() {
-    _configurePlayers();
-  }
+  final SoLoud _so = SoLoud.instance;
 
-  final AudioPlayer _sfx = AudioPlayer();
-  final AudioPlayer _brake = AudioPlayer();
-  final AudioPlayer _ui = AudioPlayer();
-  final AudioPlayer _horn = AudioPlayer();
-  final AudioPlayer _engine = AudioPlayer();
-  final AudioPlayer _music = AudioPlayer();
+  static const _dir = 'assets/audio/';
+  static const _engineFiles = [
+    'engine_idle.wav',
+    'engine_rpm_low.wav',
+    'engine_rpm_mid.wav',
+    'engine_rpm_high.wav',
+  ];
+  static const _otherFiles = [
+    'car_start.wav', 'car_off.wav', 'brake_decel.wav', 'horn.wav',
+    'music.mp3', 'ui_click.wav', 'mode_switch.wav',
+    'countdown_beep.wav', 'go_tone.wav',
+  ];
 
-  Timer? _hornFadeTimer;
-  Timer? _rpmTimer;
+  final Map<String, AudioSource> _sources = {};
+  final List<SoundHandle?> _engine = List.filled(4, null);
+  SoundHandle? _horn;
+  SoundHandle? _music;
+  Timer? _ticker;
+  Future<void>? _initFuture;
 
-  bool _engineRunning = false;
-  bool _musicRunning = false;
-  bool _hornActive = false;
-  double _hornCurrentVol = 0;
+  double _master = 1, _car = 1, _sfx = 1, _ui = 1;
+  double _targetRpm = 0, _rpm = 0, _gain = 0, _lastThrottle = 0;
+  bool _engineOn = false, _wasBraking = false, _driving = false;
+  int _startDelayTicks = 0;
+  DateTime _lastPop = DateTime.fromMillisecondsSinceEpoch(0);
 
-  double _targetRpm = 0.0; // 0.0 idle .. 1.0 redline
-  double _currentRpm = 0.0;
-  bool _powerOn = false;
-  bool _braking = false;
+  Future<void> init() => _initFuture ??= _init();
 
-  double _master = 0.8;
-  double _car = 1.0;
-  double _sfxVol = 0.75;
-  double _uiVol = 0.6;
-
-  Future<void> _configurePlayers() async {
+  Future<void> _init() async {
     try {
-      await AudioPlayer.global.setAudioContext(
-        AudioContext(
-          android: const AudioContextAndroid(
-            isSpeakerphoneOn: false,
-            stayAwake: false,
-            contentType: AndroidContentType.sonification,
-            usageType: AndroidUsageType.game,
-            audioFocus: AndroidAudioFocus.none,
-          ),
-          iOS: AudioContextIOS(
-            category: AVAudioSessionCategory.ambient,
-            options: const {AVAudioSessionOptions.mixWithOthers},
-          ),
-        ),
-      );
-      await _sfx.setReleaseMode(ReleaseMode.stop);
-      await _brake.setReleaseMode(ReleaseMode.stop);
-      await _ui.setReleaseMode(ReleaseMode.stop);
-      await _horn.setReleaseMode(ReleaseMode.loop);
-      await _engine.setReleaseMode(ReleaseMode.loop);
-      await _music.setReleaseMode(ReleaseMode.loop);
+      if (!_so.isInitialized) await _so.init();
     } catch (e) {
-      debugPrint('PRX Audio configure error: $e');
+      debugPrint('PRX audio unavailable: $e');
+      return;
     }
-
-    // Smooth 20Hz RPM simulation loop for realistic acceleration & deceleration feel.
-    _rpmTimer = Timer.periodic(const Duration(milliseconds: 50), (_) => _tickRpm());
+    for (final name in [..._engineFiles, ..._otherFiles]) {
+      try {
+        _sources[name] = await _so.loadAsset('$_dir$name');
+      } catch (e) {
+        debugPrint('PRX audio: skipped $name ($e)');
+      }
+    }
   }
 
-  void _tickRpm() {
-    if (!_engineRunning || !_powerOn) return;
-
-    final rate = _targetRpm > _currentRpm
-        ? 0.085 // punchy acceleration climb
-        : (_braking ? 0.14 : 0.045); // faster drop under brake, smooth coast-down off gas
-    final next = _currentRpm + (_targetRpm - _currentRpm) * rate;
-    if ((next - _currentRpm).abs() < 0.004) return;
-    _currentRpm = next.clamp(0.0, 1.0);
-
-    final playbackRate = (0.62 + _currentRpm * 1.65).clamp(0.5, 2.4);
-    final vol = (_master * _car * (0.20 + _currentRpm * 0.62)).clamp(0.0, 1.0);
-    try {
-      _engine.setPlaybackRate(playbackRate);
-      _engine.setVolume(vol);
-    } catch (_) {}
-  }
-
-  void updateVolumes({
+  /// Wire these to the Riverpod sliders. All values are 0.0 to 1.0.
+  void setVolumes({
     required double master,
     required double car,
     required double sfx,
     required double ui,
   }) {
-    _master = (master / 100).clamp(0.0, 1.0);
-    _car = (car / 100).clamp(0.0, 1.0);
-    _sfxVol = (sfx / 100).clamp(0.0, 1.0);
-    _uiVol = (ui / 100).clamp(0.0, 1.0);
-    try {
-      _engine.setVolume((_master * _car * (0.20 + _currentRpm * 0.62)).clamp(0.0, 1.0));
-      if (_hornActive) {
-        _hornCurrentVol = (_master * _car * 0.85).clamp(0.0, 1.0);
-        _horn.setVolume(_hornCurrentVol);
-      }
-    } catch (e) {
-      debugPrint('PRX Audio volume error: $e');
-    }
+    _master = master;
+    _car = car;
+    _sfx = sfx;
+    _ui = ui;
+    _applyMusicVolume();
+    if (_valid(_horn)) _so.setVolume(_horn!, _master * _car);
   }
 
-  Future<void> _play(AudioPlayer player, String file, double vol) async {
-    if (vol <= 0.01) return;
-    try {
-      await player.stop();
-      await player.play(AssetSource('audio/$file'), volume: vol.clamp(0.0, 1.0));
-    } catch (e) {
-      debugPrint('PRX Audio play($file) error: $e');
+  // ---------- engine ----------
+
+  void powerOn() {
+    if (_engineOn) return;
+    _engineOn = true;
+    _targetRpm = _rpm = 0;
+    _startDelayTicks = 25; // let the starter play for ~0.75 s
+    _oneShot('car_start.wav', _car);
+    for (var i = 0; i < 4; i++) {
+      if (_valid(_engine[i])) continue;
+      final src = _sources[_engineFiles[i]];
+      if (src == null) continue;
+      final h = _so.play(src, volume: 0, looping: true);
+      _so.setProtectVoice(h, true);
+      _engine[i] = h;
     }
+    _ticker ??= Timer.periodic(const Duration(milliseconds: 30), _tick);
   }
 
-  Future<void> playUiClick() => _play(_ui, 'ui_click.wav', _master * _uiVol * 0.75);
-  Future<void> playModeSwitch() => _play(_ui, 'mode_switch.wav', _master * _uiVol);
-  Future<void> playCarStart() => _play(_sfx, 'car_start.wav', _master * _car);
-  Future<void> playCarOff() => _play(_sfx, 'car_off.wav', _master * _car);
-  Future<void> playCountdownBeep() => _play(_sfx, 'beep_ready.wav', _master * _sfxVol);
-  Future<void> playGoBeep() => _play(_sfx, 'beep_go.wav', _master * _sfxVol);
-
-  Future<void> playBrakeDecel() =>
-      _play(_brake, 'brake_decel.wav', (_master * _car * 0.85).clamp(0.0, 1.0));
-
-  Future<void> setHorn(bool active) async {
-    _hornFadeTimer?.cancel();
-    _hornActive = active;
-    try {
-      if (active) {
-        final vol = (_master * _car * 0.85).clamp(0.0, 1.0);
-        if (vol <= 0.01) return;
-        _hornCurrentVol = vol;
-        await _horn.play(AssetSource('audio/horn.wav'), volume: vol);
-      } else {
-        // Smooth fade-out over ~280ms when horn is released.
-        const steps = 10;
-        final startVol = _hornCurrentVol > 0 ? _hornCurrentVol : (_master * _car * 0.85);
-        var step = 0;
-        _hornFadeTimer = Timer.periodic(const Duration(milliseconds: 28), (t) async {
-          step++;
-          final nextVol = (startVol * (1.0 - step / steps)).clamp(0.0, 1.0);
-          _hornCurrentVol = nextVol;
-          try {
-            if (step >= steps || nextVol <= 0.01) {
-              t.cancel();
-              await _horn.stop();
-            } else {
-              await _horn.setVolume(nextVol);
-            }
-          } catch (_) {
-            t.cancel();
-          }
-        });
-      }
-    } catch (e) {
-      debugPrint('PRX Audio horn error: $e');
-    }
+  void powerOff() {
+    if (!_engineOn) return;
+    _engineOn = false;
+    _driving = false;
+    _lastThrottle = 0;
+    hornUp();
+    _applyMusicVolume();
+    _oneShot('car_off.wav', _car);
   }
 
-  Future<void> updateEngine({
-    required bool powerOn,
+  /// Call whenever throttle, brake or RPM changes. All values 0.0 to 1.0.
+  void updateDrive({
+    required double rpm,
     required double throttle,
     bool braking = false,
-  }) async {
-    _powerOn = powerOn;
-    _braking = braking;
-    _targetRpm = braking ? 0.0 : throttle.clamp(0.0, 1.0);
-    try {
-      if (!powerOn) {
-        _targetRpm = 0.0;
-        _currentRpm = 0.0;
-        if (_engineRunning) {
-          _engineRunning = false;
-          await _engine.stop();
-        }
-        return;
-      }
-      if (!_engineRunning) {
-        _engineRunning = true;
-        final initVol = (_master * _car * 0.22).clamp(0.0, 1.0);
-        await _engine.play(AssetSource('audio/engine_idle.wav'), volume: initVol);
-        await _engine.setPlaybackRate(0.62);
-      }
-    } catch (e) {
-      debugPrint('PRX Audio engine error: $e');
+  }) {
+    if (!_engineOn) return;
+    _targetRpm = rpm.clamp(0.0, 1.0).toDouble();
+
+    final released = _lastThrottle > 0.5 && throttle < 0.1;
+    final brakePressed = braking && !_wasBraking;
+    final now = DateTime.now();
+    if ((released || brakePressed) &&
+        _rpm > 0.35 &&
+        now.difference(_lastPop).inMilliseconds > 600) {
+      _lastPop = now;
+      _oneShot('brake_decel.wav', _car);
+    }
+    _lastThrottle = throttle;
+    _wasBraking = braking;
+
+    final driving = throttle > 0.05;
+    if (driving != _driving) {
+      _driving = driving;
+      _applyMusicVolume();
     }
   }
 
-  /// Starts looping background music if `assets/audio/music.mp3` is provided.
-  Future<void> setMusicEnabled(bool enabled) async {
-    try {
-      if (!enabled) {
-        if (_musicRunning) {
-          _musicRunning = false;
-          await _music.stop();
-        }
-        return;
+  void _tick(Timer t) {
+    if (_engineOn && _startDelayTicks > 0) {
+      _startDelayTicks--;
+      return;
+    }
+    _gain = (_gain + (_engineOn ? 0.06 : -0.08)).clamp(0.0, 1.0).toDouble();
+    _rpm += (_targetRpm - _rpm) * 0.15; // inertia, so no sudden jumps
+
+    // Equal-power crossfade between the two layers nearest the current RPM.
+    final pos = _rpm * 3;
+    final low = math.min(pos.floor(), 2);
+    final mix = pos - low;
+
+    for (var i = 0; i < 4; i++) {
+      final h = _engine[i];
+      if (!_valid(h)) continue;
+      var weight = 0.0;
+      if (i == low) weight = math.cos(mix * math.pi / 2);
+      if (i == low + 1) weight = math.sin(mix * math.pi / 2);
+      _so.setVolume(h!, weight * _gain * _master * _car);
+      // Bend pitch around each layer's own RPM point.
+      final speed = 1.0 + (_rpm - i / 3) * 0.35;
+      _so.setRelativePlaySpeed(h, speed.clamp(0.8, 1.25).toDouble());
+    }
+
+    if (!_engineOn && _gain == 0) {
+      for (var i = 0; i < 4; i++) {
+        if (_valid(_engine[i])) unawaited(_so.stop(_engine[i]!));
+        _engine[i] = null;
       }
-      if (!_musicRunning) {
-        _musicRunning = true;
-        await _music.play(
-          AssetSource('audio/music.mp3'),
-          volume: (_master * 0.35).clamp(0.0, 1.0),
-        );
-      }
-    } catch (_) {
-      _musicRunning = false;
+      t.cancel();
+      _ticker = null;
+    }
+  }
+
+  // ---------- horn ----------
+
+  void hornDown() {
+    final src = _sources['horn.wav'];
+    if (src == null) return;
+    if (_valid(_horn)) unawaited(_so.stop(_horn!));
+    _horn = _so.play(src, volume: _master * _car, looping: true);
+    _so.setProtectVoice(_horn!, true);
+  }
+
+  /// Also call this from onTapCancel, or the horn can stick.
+  void hornUp() {
+    final h = _horn;
+    _horn = null;
+    if (!_valid(h)) return;
+    const fade = Duration(milliseconds: 250);
+    _so.fadeVolume(h!, 0, fade);
+    _so.scheduleStop(h, fade);
+  }
+
+  // ---------- music and one-shots ----------
+
+  double get _musicLevel => _master * _sfx * (_driving ? 0.3 : 0.5);
+
+  void startMusic() {
+    final src = _sources['music.mp3'];
+    if (src == null || _valid(_music)) return;
+    _music = _so.play(src, volume: _musicLevel, looping: true);
+    _so.setProtectVoice(_music!, true);
+  }
+
+  void stopMusic() {
+    if (_valid(_music)) unawaited(_so.stop(_music!));
+    _music = null;
+  }
+
+  void _applyMusicVolume() {
+    if (!_valid(_music)) return;
+    _so.fadeVolume(_music!, _musicLevel, const Duration(milliseconds: 400));
+  }
+
+  void play(PrxSfx sfx) {
+    final (file, volume) = switch (sfx) {
+      PrxSfx.uiClick => ('ui_click.wav', _ui),
+      PrxSfx.modeSwitch => ('mode_switch.wav', _ui),
+      PrxSfx.countdown => ('countdown_beep.wav', _sfx),
+      PrxSfx.go => ('go_tone.wav', _sfx),
+    };
+    _oneShot(file, volume);
+  }
+
+  void _oneShot(String file, double channel) {
+    final src = _sources[file];
+    if (src != null) _so.play(src, volume: _master * channel);
+  }
+
+  bool _valid(SoundHandle? h) =>
+      h != null && _so.isInitialized && _so.getIsValidVoiceHandle(h);
+
+  // ---------- lifecycle ----------
+
+  /// Call from an AppLifecycleListener so nothing plays in the background.
+  void setBackgrounded(bool hidden) {
+    if (hidden) hornUp();
+    for (final h in [..._engine, _music]) {
+      if (_valid(h)) _so.setPause(h!, hidden);
     }
   }
 
   void dispose() {
-    _hornFadeTimer?.cancel();
-    _rpmTimer?.cancel();
-    try {
-      _sfx.dispose();
-      _brake.dispose();
-      _ui.dispose();
-      _horn.dispose();
-      _engine.dispose();
-      _music.dispose();
-    } catch (_) {}
+    _ticker?.cancel();
+    if (_so.isInitialized) _so.deinit();
+    _sources.clear();
+    _engine.fillRange(0, 4, null);
+    _horn = _music = null;
+    _ticker = null;
+    _initFuture = null;
+    _engineOn = false;
+    _gain = 0;
   }
 }

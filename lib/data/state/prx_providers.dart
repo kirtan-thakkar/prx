@@ -46,46 +46,41 @@ class DriveCommandNotifier extends Notifier<DriveCommand> {
   }
 
   void setThrottle(double value) {
-    final prev = state.throttle;
     final next = value.clamp(0.0, 1.0);
     state = state.copyWith(throttle: next);
-    final audio = ref.read(audioServiceProvider);
-    audio.updateEngine(
-      powerOn: state.carPowerOn,
-      throttle: next,
-      braking: state.brake > 0.1,
-    );
-    if (prev > 0.4 && next == 0 && state.carPowerOn) {
-      audio.playBrakeDecel();
-    }
+    ref.read(audioServiceProvider).updateDrive(
+          rpm: next,
+          throttle: next,
+          braking: state.brake > 0.1,
+        );
     _sync();
   }
 
   void setBrake(double value) {
-    final prev = state.brake;
     final next = value.clamp(0.0, 1.0);
     state = state.copyWith(brake: next);
-    final audio = ref.read(audioServiceProvider);
-    audio.updateEngine(
-      powerOn: state.carPowerOn,
-      throttle: state.throttle,
-      braking: next > 0.1,
-    );
-    if (next > 0.1 && prev <= 0.1 && state.carPowerOn) {
-      audio.playBrakeDecel();
-    }
+    ref.read(audioServiceProvider).updateDrive(
+          rpm: next > 0.1 ? 0.0 : state.throttle,
+          throttle: state.throttle,
+          braking: next > 0.1,
+        );
     _sync();
   }
 
   void toggleHeadlights() {
     state = state.copyWith(headlightsOn: !state.headlightsOn);
-    ref.read(audioServiceProvider).playUiClick();
+    ref.read(audioServiceProvider).play(PrxSfx.uiClick);
     _sync();
   }
 
   void setHorn(bool active) {
     state = state.copyWith(hornActive: active);
-    ref.read(audioServiceProvider).setHorn(active);
+    final audio = ref.read(audioServiceProvider);
+    if (active) {
+      audio.hornDown();
+    } else {
+      audio.hornUp();
+    }
     _sync();
   }
 
@@ -94,11 +89,9 @@ class DriveCommandNotifier extends Notifier<DriveCommand> {
     state = state.copyWith(carPowerOn: turningOn, throttle: 0);
     final audio = ref.read(audioServiceProvider);
     if (turningOn) {
-      audio.playCarStart();
-      audio.updateEngine(powerOn: true, throttle: 0);
+      audio.powerOn();
     } else {
-      audio.updateEngine(powerOn: false, throttle: 0);
-      audio.playCarOff();
+      audio.powerOff();
     }
     _sync();
   }
@@ -108,14 +101,14 @@ class DriveCommandNotifier extends Notifier<DriveCommand> {
     final idx = steps.indexOf(state.speedLimitPercent);
     final next = steps[(idx + 1) % steps.length];
     state = state.copyWith(speedLimitPercent: next);
-    ref.read(audioServiceProvider).playUiClick();
+    ref.read(audioServiceProvider).play(PrxSfx.uiClick);
     _sync();
   }
 
   void setMode(PrxMode mode) {
     state = state.copyWith(mode: mode);
     ref.read(modeProvider.notifier).setMode(mode);
-    ref.read(audioServiceProvider).playModeSwitch();
+    ref.read(audioServiceProvider).play(PrxSfx.modeSwitch);
     _sync();
   }
 }
@@ -129,11 +122,11 @@ class SettingsNotifier extends Notifier<PrxSettings> {
 
   void update(PrxSettings Function(PrxSettings s) fn) {
     state = fn(state);
-    ref.read(audioServiceProvider).updateVolumes(
-          master: state.masterVolume,
-          car: state.carVolume,
-          sfx: state.sfxVolume,
-          ui: state.uiVolume,
+    ref.read(audioServiceProvider).setVolumes(
+          master: state.masterVolume / 100.0,
+          car: state.carVolume / 100.0,
+          sfx: state.sfxVolume / 100.0,
+          ui: state.uiVolume / 100.0,
         );
   }
 }

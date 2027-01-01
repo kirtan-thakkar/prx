@@ -225,6 +225,7 @@ class _BasicTab extends ConsumerWidget {
                 color: PrxColors.danger,
                 compact: true,
                 onPressed: () async {
+                  ref.read(audioServiceProvider).powerOff();
                   await transport.parkAndDisconnect();
                   if (context.mounted) context.go('/cockpit');
                 },

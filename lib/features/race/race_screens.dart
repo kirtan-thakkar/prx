@@ -6,6 +6,7 @@ import '../../core/theme/prx_theme.dart';
 import '../../core/theme/prx_tokens.dart';
 import '../../core/theme/prx_typography.dart';
 import '../../core/widgets/prx_widgets.dart';
+import '../../data/audio/prx_audio_service.dart';
 import '../../data/models/prx_models.dart';
 import '../../data/state/prx_providers.dart';
 
@@ -740,15 +741,15 @@ class _RaceCountdownScreenState extends ConsumerState<RaceCountdownScreen> {
   @override
   void initState() {
     super.initState();
-    ref.read(audioServiceProvider).playCountdownBeep();
+    ref.read(audioServiceProvider).play(PrxSfx.countdown);
     _timer = Timer.periodic(const Duration(milliseconds: 700), (t) {
       if (!mounted) return;
       if (_lit < 5) {
         setState(() => _lit++);
-        ref.read(audioServiceProvider).playCountdownBeep();
+        ref.read(audioServiceProvider).play(PrxSfx.countdown);
       } else if (!_go) {
         setState(() => _go = true);
-        ref.read(audioServiceProvider).playGoBeep();
+        ref.read(audioServiceProvider).play(PrxSfx.go);
       } else {
         t.cancel();
         context.go('/race/live');
