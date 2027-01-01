@@ -75,6 +75,7 @@ class PrxAudioService {
     if (_engineOn) return;
     _engineOn = true;
     _targetRpm = _rpm = 0;
+    _wasBraking = false;
     _startDelayTicks = 25; // let the starter play for ~0.75 s
     _oneShot('car_start.wav', _car);
     for (var i = 0; i < 4; i++) {
@@ -105,21 +106,23 @@ class PrxAudioService {
     bool braking = false,
   }) {
     if (!_engineOn) return;
-    _targetRpm = rpm.clamp(0.0, 1.0).toDouble();
+    // Gas revs the engine even if the reported RPM lags; brake drops it.
+    _targetRpm = braking
+        ? 0.0
+        : math.max(rpm, throttle * 0.9).clamp(0.0, 1.0).toDouble();
 
-    final released = _lastThrottle > 0.5 && throttle < 0.1;
+    final released = _lastThrottle > 0.5 && throttle < 0.1 && _rpm > 0.35;
     final brakePressed = braking && !_wasBraking;
     final now = DateTime.now();
-    if ((released || brakePressed) &&
-        _rpm > 0.35 &&
-        now.difference(_lastPop).inMilliseconds > 600) {
+    if (brakePressed ||
+        (released && now.difference(_lastPop).inMilliseconds > 600)) {
       _lastPop = now;
       _oneShot('brake_decel.wav', _car);
     }
     _lastThrottle = throttle;
     _wasBraking = braking;
 
-    final driving = throttle > 0.05;
+    final driving = !braking && throttle > 0.05;
     if (driving != _driving) {
       _driving = driving;
       _applyMusicVolume();
@@ -132,7 +135,9 @@ class PrxAudioService {
       return;
     }
     _gain = (_gain + (_engineOn ? 0.06 : -0.08)).clamp(0.0, 1.0).toDouble();
-    _rpm += (_targetRpm - _rpm) * 0.15; // inertia, so no sudden jumps
+    // Rev up quickly, fall slower, and drop fastest under braking.
+    final rate = _targetRpm > _rpm ? 0.2 : (_wasBraking ? 0.25 : 0.08);
+    _rpm += (_targetRpm - _rpm) * rate;
 
     // Equal-power crossfade between the two layers nearest the current RPM.
     final pos = _rpm * 3;
